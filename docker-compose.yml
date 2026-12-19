@@ -1,0 +1,37 @@
+# ============================================================
+# DOCKER COMPOSE: menyalakan semua bagian aplikasi sekaligus
+# Ada 2 "service" (bagian): app (aplikasi kita) dan qdrant (database vektor)
+# ============================================================
+
+services:
+
+  # ---------- BAGIAN 1: Aplikasi kita ----------
+  app:
+    build: . # buat dari Dockerfile di folder ini
+    container_name: agent-st
+    ports:
+      - "8000:8000" # buka di browser: localhost:8000
+    env_file:
+      - .env # baca password/API key dari file .env
+    environment:
+      # Di dalam Docker, alamat database bukan "localhost" tapi nama service-nya
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - ./dataset:/app/dataset # folder dataset dipinjamkan ke aplikasi
+    depends_on:
+      - qdrant # nyalakan qdrant dulu
+    restart: unless-stopped # otomatis nyala lagi kalau mati
+
+  # ---------- BAGIAN 2: Database Qdrant ----------
+  qdrant:
+    image: qdrant/qdrant:latest # pakai image jadi, tidak perlu dibuat
+    container_name: qdrant
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage # data disimpan permanen
+    restart: unless-stopped
+
+# Tempat penyimpanan permanen (data tetap ada walau kotak dimatikan)
+volumes:
+  qdrant_data:
