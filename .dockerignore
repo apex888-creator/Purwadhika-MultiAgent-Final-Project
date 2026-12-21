@@ -1,0 +1,10 @@
+# File yang TIDAK ikut masuk ke image
+.env
+.git
+.vscode
+**/__pycache__
+*.pyc
+tests
+README.md
+deployment_aws.md
+dataset

@@ -1,338 +1,335 @@
 """
-=====================================================================
- PREPROCESS DATASET OLIST  (versi pemula)
-=====================================================================
+src/agent_st/preprocessing.py
+=============================
+Preprocessing dataset Olist.
 
-TUJUAN
-    Mengubah 5 file CSV mentah menjadi 1 database SQLite yang rapi,
-    supaya nanti bisa dipakai untuk analisis (SQL) dan RAG (pencarian teks review).
+Input  : file CSV mentah di folder  data/
+Output : folder data/processed/
+           - olist.db                  -> dipakai Agent SQL  (sql_database.py)
+           - olist_rag_documents.jsonl -> dipakai Agent RAG  (qdrant_database.py)
 
-CARA PAKAI
-    1. Install pandas:           pip install pandas
-    2. Buat folder bernama "data" di samping file ini, isi dengan 5 CSV:
-         - olist_orders_dataset.csv
-         - olist_order_reviews_dataset.csv
-         - olist_order_items_dataset.csv
-         - olist_products_dataset.csv
-         - product_category_name_translation.csv
-    3. Jalankan:                 python preprocess_olist_pemula.py
-    4. Hasilnya: file "olist.db"
+Cara menjalankan (dari folder utama project):
+    poetry run python src/agent_st/preprocessing.py
 
-ISTILAH YANG PERLU DIKETAHUI
-    DataFrame  = tabel di Python (seperti sheet Excel). Biasanya diberi nama "df".
-    Kolom      = satu "lajur" di tabel, mis. review_score.
-    NaN / NULL = sel kosong (tidak ada isinya).
-    merge      = menggabungkan 2 tabel lewat kolom yang sama
-                 (mirip VLOOKUP di Excel).
-    SQLite     = database sederhana yang isinya cuma 1 file (.db).
+Struktur file ini (dibaca dari atas ke bawah):
+    1. PENGATURAN    : path folder & konstanta
+    2. LOAD          : baca CSV
+    3. CLEAN         : 1 fungsi = membersihkan 1 tabel
+    4. BUILD         : gabungkan tabel + buat dokumen RAG
+    5. SAVE          : simpan ke SQLite & JSONL
+    6. RUN           : urutan eksekusi (fungsi run_preprocessing)
 
-PETA ALUR (dibaca dari atas ke bawah)
-    Langkah 1  Baca CSV
-    Langkah 2  Lengkapi terjemahan kategori
-    Langkah 3  Rapikan tabel products
-    Langkah 4  Rapikan tabel orders (hitung keterlambatan)
-    Langkah 5  Rapikan tabel reviews
-    Langkah 6  Cari kategori produk di setiap order
-    Langkah 7  Gabungkan semuanya jadi tabel review_category
-    Langkah 8  Siapkan tabel rag_corpus (teks yang akan dicari)
-    Langkah 9  Simpan ke database
-    Langkah 10 Cek hasil
+Aturan maintain: 1 fungsi hanya mengerjakan 1 hal.
+Kalau ada bug di tabel X, cari fungsi clean_X.
 """
 
-import sqlite3          # untuk membuat database SQLite
-import pandas as pd     # untuk mengolah tabel
+import re
+import sqlite3
+import unicodedata
+from pathlib import Path
 
-# ---------------------------------------------------------------------
-# PENGATURAN (ubah di sini kalau lokasi file kamu berbeda)
-# ---------------------------------------------------------------------
-FOLDER_DATA = "data"        # folder tempat CSV berada
-FILE_DATABASE = "olist.db"  # nama database yang akan dibuat
+import pandas as pd
 
 
-# =====================================================================
-# LANGKAH 1: BACA CSV
-# =====================================================================
-# pd.read_csv membaca file CSV menjadi DataFrame.
-print("Langkah 1: membaca CSV ...")
+# =============================================================
+# 1. PENGATURAN
+# =============================================================
+# Path dihitung dari lokasi file ini, jadi aman dijalankan dari folder mana pun.
+# preprocessing.py -> agent_st -> src -> (folder utama project)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = PROJECT_ROOT / "data"
+OUTPUT_DIR = DATA_DIR / "processed"
 
-orders = pd.read_csv(FOLDER_DATA + "/olist_orders_dataset.csv")
-reviews = pd.read_csv(FOLDER_DATA + "/olist_order_reviews_dataset.csv")
-items = pd.read_csv(FOLDER_DATA + "/olist_order_items_dataset.csv")
-products = pd.read_csv(FOLDER_DATA + "/olist_products_dataset.csv")
-terjemahan = pd.read_csv(
-    FOLDER_DATA + "/product_category_name_translation.csv")
+DB_PATH = OUTPUT_DIR / "olist.db"
+RAG_PATH = OUTPUT_DIR / "olist_rag_documents.jsonl"
 
-print("  jumlah baris orders  :", len(orders))
-print("  jumlah baris reviews :", len(reviews))
+SQL_TABLE_NAME = "olist_sales"
 
-
-# =====================================================================
-# LANGKAH 2: LENGKAPI TERJEMAHAN KATEGORI
-# =====================================================================
-# Nama kategori di data asli berbahasa Portugis (mis. "beleza_saude").
-# Tabel terjemahan mengubahnya ke Inggris ("health_beauty").
-# Ada 2 kategori yang tidak punya terjemahan, jadi kita tambah sendiri.
-print("Langkah 2: melengkapi terjemahan ...")
-
-tambahan = pd.DataFrame({
-    "product_category_name": [
-        "pc_gamer",
-        "portateis_cozinha_e_preparadores_de_alimentos",
-    ],
-    "product_category_name_english": [
-        "pc_gamer",
-        "portable_kitchen_and_food_preparers",
-    ],
-})
-
-# pd.concat = menempelkan tabel "tambahan" di bawah tabel "terjemahan"
-terjemahan = pd.concat([terjemahan, tambahan], ignore_index=True)
-
-
-# =====================================================================
-# LANGKAH 3: RAPIKAN TABEL PRODUCTS
-# =====================================================================
-print("Langkah 3: merapikan products ...")
-
-# 3a. Betulkan typo nama kolom bawaan dataset ("lenght" -> "length")
-products = products.rename(columns={
-    "product_name_lenght": "product_name_length",
-    "product_description_lenght": "product_description_length",
-})
-
-# 3b. Produk tanpa kategori diisi "unknown" (supaya tidak hilang saat digabung)
-products["product_category_name"] = products["product_category_name"].fillna(
-    "unknown")
-
-# 3c. Tempelkan nama kategori bahasa Inggris (seperti VLOOKUP).
-#     how="left" artinya: semua baris products dipertahankan.
-products = products.merge(terjemahan, on="product_category_name", how="left")
-
-# 3d. Kategori "unknown" tidak ada di tabel terjemahan, jadi hasilnya kosong.
-#     Isi juga dengan "unknown".
-products["product_category_name_english"] = products["product_category_name_english"].fillna(
-    "unknown")
-
-
-# =====================================================================
-# LANGKAH 4: RAPIKAN TABEL ORDERS
-# =====================================================================
-print("Langkah 4: merapikan orders ...")
-
-# 4a. Kolom tanggal awalnya berupa teks. Ubah ke format tanggal asli
-#     supaya bisa dikurangkan.
-kolom_tanggal = [
-    "order_purchase_timestamp",
-    "order_approved_at",
-    "order_delivered_carrier_date",
-    "order_delivered_customer_date",
-    "order_estimated_delivery_date",
-]
-for nama_kolom in kolom_tanggal:
-    orders[nama_kolom] = pd.to_datetime(orders[nama_kolom])
-
-# 4b. Hitung selisih hari: tanggal barang tiba dikurangi tanggal estimasi.
-#       hasil positif -> terlambat
-#       hasil negatif -> lebih cepat dari estimasi
-#       kosong        -> barang belum tiba (dibatalkan / masih dikirim)
-selisih = orders["order_delivered_customer_date"] - \
-    orders["order_estimated_delivery_date"]
-orders["delivery_delay_days"] = (selisih.dt.total_seconds() / 86400).round(1)
-
-# 4c. Buat kolom is_late: 1 = terlambat, 0 = tidak terlambat.
-#     Kalau barang belum tiba, dibiarkan kosong (karena belum bisa dinilai).
-orders["is_late"] = None
-orders.loc[orders["delivery_delay_days"] > 0, "is_late"] = 1
-orders.loc[orders["delivery_delay_days"] <= 0, "is_late"] = 0
-
-
-# =====================================================================
-# LANGKAH 5: RAPIKAN TABEL REVIEWS
-# =====================================================================
-print("Langkah 5: merapikan reviews ...")
-
-# 5a. Hapus spasi di awal/akhir teks, dan ubah teks kosong ("") jadi NULL.
-for nama_kolom in ["review_comment_title", "review_comment_message"]:
-    reviews[nama_kolom] = reviews[nama_kolom].str.strip()
-    reviews.loc[reviews[nama_kolom] == "", nama_kolom] = None
-
-# 5b. Buat penanda (flag): 1 = ada isinya, 0 = kosong.
-#     .notna() menghasilkan True/False, .astype(int) mengubahnya jadi 1/0.
-reviews["has_title"] = reviews["review_comment_title"].notna().astype(int)
-reviews["has_message"] = reviews["review_comment_message"].notna().astype(int)
-
-# has_comment = 1 kalau title ATAU message ada (jumlahnya lebih dari 0)
-reviews["has_comment"] = (
-    (reviews["has_title"] + reviews["has_message"]) > 0).astype(int)
-
-# 5c. Ubah kolom tanggal ke format tanggal
-reviews["review_creation_date"] = pd.to_datetime(
-    reviews["review_creation_date"])
-reviews["review_answer_timestamp"] = pd.to_datetime(
-    reviews["review_answer_timestamp"])
-
-# 5d. review_id ternyata tidak unik sendirian. Pasangan (review_id, order_id)
-#     yang dianggap unik. Buang baris yang pasangannya kembar.
-reviews = reviews.drop_duplicates(subset=["review_id", "order_id"])
-
-
-# =====================================================================
-# LANGKAH 6: CARI KATEGORI PRODUK DI SETIAP ORDER
-# =====================================================================
-# Masalah: review menempel ke ORDER, bukan ke produk.
-# Satu order bisa berisi banyak produk dari beberapa kategori.
-# Jalurnya:  order -> items -> products -> kategori
-print("Langkah 6: mencari kategori tiap order ...")
-
-# 6a. Gabungkan items dengan products (ambil kolom kategorinya saja)
-kategori_item = items[["order_id", "product_id"]].merge(
-    products[["product_id", "product_category_name",
-              "product_category_name_english"]],
-    on="product_id",
-    how="left",
-)
-
-# 6b. Satu order dengan 5 produk sekategori jangan dihitung 5 kali.
-#     Simpan 1 baris per (order, kategori).
-kategori_order = kategori_item.drop_duplicates(
-    subset=["order_id", "product_category_name"])
-kategori_order = kategori_order.drop(columns="product_id")
-
-# 6c. Hitung ada berapa kategori berbeda di tiap order.
-#     groupby = kelompokkan per order_id, size = hitung jumlah barisnya.
-jumlah_kategori = kategori_order.groupby(
-    "order_id").size().reset_index(name="n_categories_in_order")
-kategori_order = kategori_order.merge(
-    jumlah_kategori, on="order_id", how="left")
-
-
-# =====================================================================
-# LANGKAH 7: GABUNGKAN JADI TABEL review_category
-# =====================================================================
-# Ini tabel utama untuk analisis. Satu baris = satu review x satu kategori.
-print("Langkah 7: membuat review_category ...")
-
-# 7a. Tempelkan info order (status, tanggal, keterlambatan) ke setiap review
-kolom_order = ["order_id", "order_status", "order_purchase_timestamp",
-               "delivery_delay_days", "is_late"]
-review_category = reviews.merge(orders[kolom_order], on="order_id", how="left")
-
-# 7b. Tempelkan kategori produk
-review_category = review_category.merge(
-    kategori_order, on="order_id", how="left")
-
-# 7c. Review yang ordernya tidak punya produk (dibatalkan / unavailable)
-#     tidak punya kategori. Beri label "unknown".
-review_category["product_category_name"] = review_category["product_category_name"].fillna(
-    "unknown")
-review_category["product_category_name_english"] = review_category["product_category_name_english"].fillna(
-    "unknown")
-review_category["n_categories_in_order"] = review_category["n_categories_in_order"].fillna(
-    0).astype(int)
-
-# 7d. Pilih kolom yang dipakai dan urutkan
-review_category = review_category[[
-    "review_id", "order_id", "review_score",
-    "review_comment_title", "review_comment_message",
-    "has_title", "has_message", "has_comment",
-    "product_category_name", "product_category_name_english",
-    "n_categories_in_order",
-    "order_status", "order_purchase_timestamp",
-    "delivery_delay_days", "is_late",
-    "review_creation_date",
-]]
-
-
-# =====================================================================
-# LANGKAH 8: SIAPKAN rag_corpus (TEKS YANG AKAN DICARI)
-# =====================================================================
-# RAG hanya butuh review yang punya teks (message). Ambil yang has_message = 1.
-print("Langkah 8: membuat rag_corpus ...")
-
-rag_corpus = review_category[review_category["has_message"] == 1].copy()
-
-# Kolom "text" = isi yang nanti diubah jadi vektor (embedding).
-# Awalnya isinya message. Kalau review punya judul, judul ditempel di depan.
-rag_corpus["text"] = rag_corpus["review_comment_message"]
-punya_judul = rag_corpus["has_title"] == 1
-rag_corpus.loc[punya_judul, "text"] = (
-    rag_corpus.loc[punya_judul, "review_comment_title"]
-    + ". "
-    + rag_corpus.loc[punya_judul, "review_comment_message"]
-)
-
-# doc_id = nomor identitas dokumen (review_id + kategori, supaya unik)
-rag_corpus["doc_id"] = rag_corpus["review_id"] + \
-    "_" + rag_corpus["product_category_name"]
-
-rag_corpus = rag_corpus[[
-    "doc_id", "review_id", "order_id", "text", "review_score",
-    "product_category_name_english", "is_late", "delivery_delay_days",
-    "order_status", "review_creation_date",
-]]
-
-
-# =====================================================================
-# LANGKAH 9: SIMPAN KE DATABASE SQLITE
-# =====================================================================
-print("Langkah 9: menyimpan ke database ...")
-
-koneksi = sqlite3.connect(FILE_DATABASE)   # membuat/membuka file database
-
-# Daftar tabel yang akan disimpan: { nama_tabel_di_database : DataFrame }
-daftar_tabel = {
-    "orders": orders,
-    "reviews": reviews,
-    "order_items": items,
-    "products": products,
-    "category_translation": terjemahan,
-    "review_category": review_category,
-    "rag_corpus": rag_corpus,
+# 2 kategori ini tidak ada di file terjemahan bawaan Olist
+EXTRA_CATEGORY_TRANSLATION = {
+    "pc_gamer": "pc_gamer",
+    "portateis_cozinha_e_preparadores_de_alimentos": "portable_kitchen_food_preparers",
 }
 
-for nama_tabel, df in daftar_tabel.items():
-    # if_exists="replace" = kalau tabel sudah ada, timpa dengan yang baru
-    df.to_sql(nama_tabel, koneksi, if_exists="replace", index=False)
-    print("  tersimpan:", nama_tabel, "(", len(df), "baris )")
-
-# Index = "daftar isi" supaya pencarian cepat dan data tidak kembar.
-koneksi.executescript("""
-CREATE UNIQUE INDEX IF NOT EXISTS ux_orders   ON orders(order_id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_reviews  ON reviews(review_id, order_id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_items    ON order_items(order_id, order_item_id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_products ON products(product_id);
-CREATE INDEX IF NOT EXISTS ix_rc_kategori ON review_category(product_category_name_english);
-CREATE INDEX IF NOT EXISTS ix_rag_kategori ON rag_corpus(product_category_name_english);
-""")
-koneksi.commit()
+MAX_REVIEWS_PER_PRODUCT = 3   # jumlah contoh review di tiap dokumen RAG
+MAX_REVIEW_CHARS = 200        # review dipotong agar dokumen tidak terlalu panjang
 
 
-# =====================================================================
-# LANGKAH 10: CEK HASIL
-# =====================================================================
-print()
-print("Langkah 10: cek hasil")
+# =============================================================
+# 2. LOAD
+# =============================================================
+def load_raw_data() -> dict:
+    """Baca semua CSV, kembalikan dalam bentuk dictionary {nama: DataFrame}."""
+    file_names = {
+        "orders": "olist_orders_dataset.csv",
+        "items": "olist_order_items_dataset.csv",
+        "payments": "olist_order_payments_dataset.csv",
+        "reviews": "olist_order_reviews_dataset.csv",
+        "products": "olist_products_dataset.csv",
+        "sellers": "olist_sellers_dataset.csv",
+        "translation": "product_category_name_translation.csv",
+    }
+    tables = {}
+    for name, file_name in file_names.items():
+        tables[name] = pd.read_csv(DATA_DIR / file_name)
+        print(f"  [load] {name:<12} {len(tables[name]):>7} baris")
+    return tables
 
-# Cek 1: tidak boleh ada review yang hilang
-jumlah_review_asli = len(reviews)
-jumlah_review_unik = review_category[[
-    "review_id", "order_id"]].drop_duplicates().shape[0]
-print("  review asli           :", jumlah_review_asli)
-print("  review di tabel baru  :", jumlah_review_unik, "(harus sama)")
 
-# Cek 2: contoh query SQL, rata-rata skor tepat waktu vs terlambat
-hasil = pd.read_sql("""
-    SELECT is_late,
-           COUNT(*) AS jumlah,
-           ROUND(AVG(review_score), 2) AS rata_rata_skor
-    FROM review_category
-    WHERE is_late IS NOT NULL
-    GROUP BY is_late
-""", koneksi)
-print()
-print("  Rata-rata skor (is_late: 0 = tepat waktu, 1 = terlambat)")
-print(hasil.to_string(index=False))
+# =============================================================
+# 3. CLEAN  (1 fungsi = 1 tabel)
+# =============================================================
+def clean_products(products: pd.DataFrame, translation: pd.DataFrame) -> pd.DataFrame:
+    """Terjemahkan kategori ke Inggris, isi data kosong, pilih kolom penting."""
+    # Tambahkan 2 kategori yang belum ada di tabel terjemahan
+    extra = pd.DataFrame({
+        "product_category_name": list(EXTRA_CATEGORY_TRANSLATION.keys()),
+        "product_category_name_english": list(EXTRA_CATEGORY_TRANSLATION.values()),
+    })
+    translation = pd.concat([translation, extra], ignore_index=True)
 
-koneksi.close()
-print()
-print("Selesai! Database tersimpan di:", FILE_DATABASE)
+    # merge = seperti VLOOKUP di Excel
+    products = products.merge(
+        translation, on="product_category_name", how="left")
+
+    # Kategori kosong -> "unknown"
+    products["product_category"] = products["product_category_name_english"].fillna(
+        "unknown")
+
+    # Berat & ukuran kosong -> isi dengan nilai tengah (median)
+    size_columns = ["product_weight_g", "product_length_cm",
+                    "product_height_cm", "product_width_cm"]
+    for column in size_columns:
+        products[column] = products[column].fillna(products[column].median())
+
+    return products[["product_id", "product_category"] + size_columns]
+
+
+def clean_reviews(reviews: pd.DataFrame) -> pd.DataFrame:
+    """Sisakan 1 review (yang terbaru) per order, lalu rapikan teksnya."""
+    # Ada order yang punya >1 review. Kalau dibiarkan, baris order akan dobel saat merge.
+    reviews = reviews.sort_values("review_answer_timestamp", ascending=False)
+    reviews = reviews.drop_duplicates(subset="order_id", keep="first")
+
+    # Review tanpa teks -> string kosong; hapus enter agar 1 review = 1 baris
+    reviews["review_comment_message"] = (
+        reviews["review_comment_message"]
+        .fillna("")
+        .str.replace(r"[\r\n]+", " ", regex=True)
+        .str.strip()
+    )
+    return reviews[["order_id", "review_score", "review_comment_message"]]
+
+
+def clean_orders(orders: pd.DataFrame) -> pd.DataFrame:
+    """Ubah teks tanggal jadi tanggal, hitung lama pengiriman."""
+    date_columns = ["order_purchase_timestamp",
+                    "order_delivered_customer_date"]
+    for column in date_columns:
+        orders[column] = pd.to_datetime(orders[column])
+
+    # Kosong (NaN) untuk pesanan yang belum sampai. Sengaja tidak diisi.
+    orders["delivery_days"] = (
+        orders["order_delivered_customer_date"] -
+        orders["order_purchase_timestamp"]
+    ).dt.days
+
+    orders["purchase_date"] = orders["order_purchase_timestamp"].dt.strftime(
+        "%Y-%m-%d")
+    return orders[["order_id", "order_status", "purchase_date", "delivery_days"]]
+
+
+def clean_city_name(city: str) -> str:
+    """
+    Rapikan 1 nama kota. Contoh:
+        'são paulo'             -> 'sao paulo'
+        'lages - sc'            -> 'lages'
+        'sao paulo / sao paulo' -> 'sao paulo'
+        '04482255'              -> 'unknown'
+    """
+    city = str(city).lower().strip()
+    # Hapus aksen (ã -> a, é -> e)
+    city = unicodedata.normalize("NFKD", city).encode(
+        "ascii", "ignore").decode("ascii")
+    # Ambil bagian pertama sebelum tanda pemisah ( / , " - " )
+    city = re.split(r"/|,| - ", city)[0].strip()
+    # Kalau tidak ada huruf sama sekali (misal hanya angka) -> unknown
+    if not re.search(r"[a-z]", city):
+        return "unknown"
+    return city
+
+
+def clean_sellers(sellers: pd.DataFrame) -> pd.DataFrame:
+    """Rapikan nama kota seller (di data asli ada yang berantakan)."""
+    sellers["seller_city"] = sellers["seller_city"].apply(clean_city_name)
+    sellers["seller_state"] = sellers["seller_state"].str.upper().str.strip()
+    return sellers[["seller_id", "seller_city", "seller_state"]]
+
+
+def summarize_payments(payments: pd.DataFrame) -> pd.DataFrame:
+    """
+    Ringkas pembayaran menjadi 1 baris per order.
+    Satu order bisa dibayar dengan beberapa cara (misal voucher + kartu kredit).
+    """
+    # Metode utama = metode dengan nilai bayar terbesar
+    biggest_first = payments.sort_values("payment_value", ascending=False)
+    main_method = biggest_first.drop_duplicates(
+        "order_id")[["order_id", "payment_type"]]
+
+    totals = payments.groupby("order_id").agg(
+        order_payment_value=("payment_value", "sum"),
+        payment_installments=("payment_installments", "max"),
+    ).reset_index()
+
+    result = totals.merge(main_method, on="order_id")
+    result["order_payment_value"] = result["order_payment_value"].round(2)
+    return result
+
+
+# =============================================================
+# 4. BUILD
+# =============================================================
+def build_sales_table(tables: dict) -> pd.DataFrame:
+    """Gabungkan semua tabel bersih menjadi 1 tabel (1 baris = 1 item pesanan)."""
+    items = tables["items"]
+
+    sales = (
+        items
+        .merge(clean_orders(tables["orders"]), on="order_id", how="left")
+        .merge(clean_products(tables["products"], tables["translation"]), on="product_id", how="left")
+        .merge(clean_sellers(tables["sellers"]), on="seller_id", how="left")
+        .merge(clean_reviews(tables["reviews"]), on="order_id", how="left")
+        .merge(summarize_payments(tables["payments"]), on="order_id", how="left")
+    )
+
+    sales["review_comment_message"] = sales["review_comment_message"].fillna(
+        "")
+    sales["total_value"] = (sales["price"] + sales["freight_value"]).round(2)
+    sales = sales.drop(columns=["shipping_limit_date"])
+
+    # Pengaman: merge yang benar TIDAK boleh menambah jumlah baris
+    if len(sales) != len(items):
+        raise ValueError(
+            f"Jumlah baris berubah: {len(items)} -> {len(sales)}. Cek duplikat saat merge.")
+
+    print(
+        f"  [build] tabel gabungan: {len(sales)} baris, {sales.shape[1]} kolom")
+    return sales
+
+
+def pick_sample_reviews(sales: pd.DataFrame) -> pd.DataFrame:
+    """Ambil maksimal beberapa contoh review ber-teks untuk tiap produk."""
+    with_text = sales[sales["review_comment_message"] != ""]
+    unique_text = with_text.drop_duplicates(
+        ["product_id", "review_comment_message"])
+    top_reviews = unique_text.groupby(
+        "product_id").head(MAX_REVIEWS_PER_PRODUCT)
+
+    top_reviews = top_reviews.assign(
+        short_review=top_reviews["review_comment_message"].str.slice(
+            0, MAX_REVIEW_CHARS)
+    )
+    return (
+        top_reviews.groupby("product_id")["short_review"]
+        .apply(" | ".join)
+        .reset_index(name="sample_reviews")
+    )
+
+
+def make_document_text(row: pd.Series) -> str:
+    """Susun 1 baris data produk menjadi 1 kalimat dokumen untuk RAG."""
+    rating = "belum ada" if pd.isna(
+        row["avg_review_score"]) else f"{row['avg_review_score']:.1f} dari 5"
+    reviews = row["sample_reviews"] if isinstance(
+        row["sample_reviews"], str) else "belum ada ulasan tertulis"
+    payment = row["main_payment_type"] if isinstance(
+        row["main_payment_type"], str) else "tidak diketahui"
+
+    return (
+        f"Produk kategori {row['product_category']}. "
+        f"Harga rata-rata R$ {row['avg_price']:.2f}. "
+        f"Rating pelanggan: {rating}. "
+        f"Terjual {row['total_sold']} kali. "
+        f"Dijual oleh seller dari kota {row['seller_cities']} ({row['seller_states']}). "
+        f"Pembayaran paling umum: {payment}. "
+        f"Ulasan pelanggan: {reviews}"
+    )
+
+
+def build_rag_documents(sales: pd.DataFrame) -> pd.DataFrame:
+    """Buat 1 dokumen RAG per produk. Kolom lain disimpan sebagai metadata."""
+    summary = sales.groupby("product_id").agg(
+        product_category=("product_category", "first"),
+        avg_price=("price", "mean"),
+        avg_review_score=("review_score", "mean"),
+        total_sold=("order_id", "count"),
+        seller_cities=("seller_city", lambda x: ", ".join(
+            sorted(set(x.dropna())))),
+        seller_states=("seller_state", lambda x: ", ".join(
+            sorted(set(x.dropna())))),
+        main_payment_type=("payment_type", lambda x: x.mode(
+        ).iloc[0] if x.notna().any() else None),
+    ).reset_index()
+
+    summary = summary.merge(pick_sample_reviews(sales),
+                            on="product_id", how="left")
+    summary["document_text"] = summary.apply(make_document_text, axis=1)
+
+    summary["avg_price"] = summary["avg_price"].round(2)
+    summary["avg_review_score"] = summary["avg_review_score"].round(2)
+
+    print(f"  [build] dokumen RAG: {len(summary)} dokumen")
+    return summary
+
+
+# =============================================================
+# 5. SAVE
+# =============================================================
+def save_to_sqlite(sales: pd.DataFrame) -> None:
+    """Simpan tabel gabungan ke SQLite. Dipakai oleh sql_database.py."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    if DB_PATH.exists():
+        DB_PATH.unlink()   # hapus db lama supaya selalu bersih
+
+    with sqlite3.connect(DB_PATH) as conn:
+        sales.to_sql(SQL_TABLE_NAME, conn, index=False)
+        # Index = "daftar isi" agar query lebih cepat
+        conn.execute(
+            f"CREATE INDEX idx_category ON {SQL_TABLE_NAME}(product_category)")
+        conn.execute(
+            f"CREATE INDEX idx_seller_city ON {SQL_TABLE_NAME}(seller_city)")
+        conn.execute(f"CREATE INDEX idx_order ON {SQL_TABLE_NAME}(order_id)")
+    print(f"  [save] SQLite  -> {DB_PATH}")
+
+
+def save_rag_documents(documents: pd.DataFrame) -> None:
+    """Simpan dokumen RAG ke JSONL. Dibaca oleh qdrant_database.py."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    documents.to_json(RAG_PATH, orient="records",
+                      lines=True, force_ascii=False)
+    print(f"  [save] JSONL   -> {RAG_PATH}")
+
+
+# =============================================================
+# 6. RUN
+# =============================================================
+def run_preprocessing() -> None:
+    """Urutan kerja: load -> build tabel -> build dokumen -> save."""
+    print("1. Load data mentah")
+    tables = load_raw_data()
+
+    print("2. Bersihkan & gabungkan tabel")
+    sales = build_sales_table(tables)
+
+    print("3. Buat dokumen RAG")
+    documents = build_rag_documents(sales)
+
+    print("4. Simpan hasil")
+    save_to_sqlite(sales)
+    save_rag_documents(documents)
+
+    print("Selesai.")
+
+
+if __name__ == "__main__":
+    run_preprocessing()

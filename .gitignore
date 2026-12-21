@@ -1,4 +1,7 @@
 .env
 __pycache__
-lambda-env.json
-.dockerignore
+*pyc
+lambda-env.jsondata/*.db
+data/processed/
+data/*.csv
+data/processed/
