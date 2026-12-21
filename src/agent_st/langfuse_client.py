@@ -8,13 +8,18 @@ Cara pakai di file lain:
     teks = get_prompt_from_langfuse("SQL-agent", skema="isi skema di sini")
 """
 
+from pathlib import Path
+
 from dotenv import load_dotenv
 from langfuse import get_client
 
-# Baca file .env (isinya kunci rahasia Langfuse)
-load_dotenv()
+# Baca file .env dari folder utama project (sama seperti qdrant_database.py),
+# jadi aman dijalankan dari folder mana pun.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env")
 
 # Buat koneksi ke Langfuse (cukup sekali)
+# Butuh LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_HOST di .env
 langfuse = get_client()
 
 
