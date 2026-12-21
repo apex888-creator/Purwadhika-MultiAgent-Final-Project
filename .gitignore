@@ -1,7 +1,9 @@
 .env
-__pycache__
-*pyc
-lambda-env.jsondata/*.db
-data/processed/
+__pycache__/
+*.pyc
+lambda-env.json
+
+# Dataset
 data/*.csv
+data/*.db
 data/processed/
