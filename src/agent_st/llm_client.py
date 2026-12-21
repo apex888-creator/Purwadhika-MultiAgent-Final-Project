@@ -35,7 +35,7 @@ if not OPENROUTER_API_KEY:
     raise ValueError("Variabel OPENROUTER_API_KEY belum diisi di file .env")
 
 # Nama model (format OpenRouter: "penyedia/nama-model")
-CHAT_MODEL = os.getenv("AGENT_MODEL", "openai/gpt-4o-mini")
+CHAT_MODEL = os.getenv("LLM_MODEL")
 
 MAX_STEPS = 5   # batas putaran tool, supaya agent tidak berputar selamanya
 
