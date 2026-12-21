@@ -6,8 +6,8 @@ File ini punya 2 tugas:
     2. search_products()  : cari produk (dipakai Agent RAG)
 
 Cara menjalankan:
-    python src/agent_st/qdrant_database.py          -> upload data
-    python src/agent_st/qdrant_database.py --test   -> tes pencarian
+    poetry run python src/agent_st/qdrant_database.py          -> upload data
+    poetry run python src/agent_st/qdrant_database.py --test   -> tes pencarian
 """
 
 import json
@@ -21,22 +21,46 @@ from openai import OpenAI
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
 
-load_dotenv()  # baca file .env
-
 # =============================================================
 # 1. PENGATURAN
 # =============================================================
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RAG_PATH = PROJECT_ROOT / "data" / "processed" / "olist_rag_documents.jsonl"
 
-COLLECTION_NAME = "olist_products"
-EMBEDDING_MODEL = "text-embedding-3-small"
-VECTOR_SIZE = 1536   # ukuran angka untuk model di atas
-BATCH_SIZE = 100     # upload 100 dokumen sekali jalan
+# Baca file .env yang ada di folder utama project
+load_dotenv(PROJECT_ROOT / ".env")
 
-qdrant = QdrantClient(url=os.getenv("QDRANT_URL"),
-                      api_key=os.getenv("QDRANT_API_KEY"))
-openai_client = OpenAI()
+QDRANT_URL = os.getenv("QDRANT_URL")
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+
+# Kalau di .env kosong, pakai nilai bawaan (setelah tanda "or")
+COLLECTION_NAME = os.getenv("QDRANT_COLLECTION_NAME")
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL")
+
+# OpenRouter butuh nama model dengan awalan penyedia, contoh: openai/...
+# Kalau di .env belum ada awalan, kita tambahkan otomatis.
+if "/" not in EMBEDDING_MODEL:
+    EMBEDDING_MODEL = "openai/" + EMBEDDING_MODEL
+
+BATCH_SIZE = 100  # upload 100 dokumen sekali jalan
+
+# Cek dulu: kalau ada variabel .env yang kosong, beri pesan yang jelas
+for name, value in [("QDRANT_URL", QDRANT_URL),
+                    ("QDRANT_API_KEY", QDRANT_API_KEY),
+                    ("OPENROUTER_API_KEY", OPENROUTER_API_KEY)]:
+    if not value:
+        raise ValueError(f"Variabel {name} belum diisi di file .env")
+
+# Sambungan ke Qdrant
+qdrant = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+
+# Sambungan ke OpenRouter (cara pakainya sama dengan OpenAI,
+# hanya alamat server dan kuncinya berbeda)
+embedding_client = OpenAI(
+    api_key=OPENROUTER_API_KEY,
+    base_url="https://openrouter.ai/api/v1",
+)
 
 
 # =============================================================
@@ -44,7 +68,7 @@ openai_client = OpenAI()
 # =============================================================
 def embed(texts: list) -> list:
     """Ubah daftar teks menjadi daftar angka (embedding)."""
-    response = openai_client.embeddings.create(
+    response = embedding_client.embeddings.create(
         model=EMBEDDING_MODEL, input=texts)
     return [item.embedding for item in response.data]
 
@@ -56,11 +80,15 @@ def upload_documents() -> None:
     """Baca file JSONL lalu upload ke Qdrant."""
     # Buat collection (seperti tabel) kalau belum ada
     if not qdrant.collection_exists(COLLECTION_NAME):
+        # Ukuran angka tiap model berbeda, jadi kita cek langsung
+        # dengan mengubah 1 teks percobaan.
+        vector_size = len(embed(["tes"])[0])
         qdrant.create_collection(
             collection_name=COLLECTION_NAME,
             vectors_config=VectorParams(
-                size=VECTOR_SIZE, distance=Distance.COSINE),
+                size=vector_size, distance=Distance.COSINE),
         )
+        print(f"Collection '{COLLECTION_NAME}' dibuat (ukuran {vector_size})")
 
     # Baca dokumen (1 baris = 1 dokumen)
     documents = []
