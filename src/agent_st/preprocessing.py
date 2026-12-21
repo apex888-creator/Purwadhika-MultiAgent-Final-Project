@@ -1,6 +1,4 @@
 """
-src/agent_st/preprocessing.py
-=============================
 Preprocessing dataset Olist.
 
 Input  : file CSV mentah di folder  data/

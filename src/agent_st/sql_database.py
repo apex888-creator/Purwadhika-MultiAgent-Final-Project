@@ -1,6 +1,4 @@
 """
-src/agent_st/sql_database.py
-============================
 Database SQL untuk Agent SQL.
 
 File ini hanya punya 2 tugas:

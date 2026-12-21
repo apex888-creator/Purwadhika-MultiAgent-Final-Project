@@ -1,177 +1,120 @@
 """
-Upload data lowongan (jobs_clean.jsonl) ke Qdrant.
+Vector database (Qdrant) untuk Agent RAG.
 
-Cara menjalankan (dari folder utama project):
-    poetry run python src/agent_st/ingest_jobs.py
+File ini punya 2 tugas:
+    1. upload_documents() : upload dokumen ke Qdrant (dijalankan 1x saja)
+    2. search_products()  : cari produk (dipakai Agent RAG)
 
-Ringkasnya, script ini melakukan 5 langkah:
-    1. Baca file jobs_clean.jsonl
-    2. Ubah tiap baris jadi "Document" (teks + info tambahan)
-    3. Siapkan koneksi ke Qdrant dan model embedding
-    4. Buat collection di Qdrant (kalau belum ada)
-    5. Upload semua Document sedikit demi sedikit (per batch)
-
-Script ini AMAN dijalankan berkali-kali: ID tiap data sudah tetap,
-jadi data yang sama hanya akan ditimpa, bukan dobel.
+Cara menjalankan:
+    python src/agent_st/qdrant_database.py          -> upload data
+    python src/agent_st/qdrant_database.py --test   -> tes pencarian
 """
 
 import json
 import os
+import sys
+import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
-from langchain_core.documents import Document
-from langchain_openai.embeddings import OpenAIEmbeddings
-from langchain_qdrant import QdrantVectorStore
+from openai import OpenAI
 from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, PayloadSchemaType, VectorParams
+from qdrant_client.models import Distance, PointStruct, VectorParams
 
-# Baca isi file .env (QDRANT_URL, QDRANT_API_KEY, dll.)
-load_dotenv()
+load_dotenv()  # baca file .env
 
-# ---------------------------------------------------------------
-# PENGATURAN (ubah di sini kalau perlu)
-# ---------------------------------------------------------------
-# Lokasi file data: <folder project>/dataset/jobs_clean.jsonl
-FOLDER_PROJECT = Path(__file__).resolve().parents[2]
-FILE_DATA = FOLDER_PROJECT / "dataset" / "jobs_clean.jsonl"
+# =============================================================
+# 1. PENGATURAN
+# =============================================================
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+RAG_PATH = PROJECT_ROOT / "data" / "processed" / "olist_rag_documents.jsonl"
 
-# Nama collection di Qdrant. Sengaja BEDA dari collection movies.
-NAMA_COLLECTION = os.getenv("QDRANT_COLLECTION_NAME")
-if not NAMA_COLLECTION:
-    raise SystemExit("QDRANT_COLLECTION_NAME belum diisi di file .env")
+COLLECTION_NAME = "olist_products"
+EMBEDDING_MODEL = "text-embedding-3-small"
+VECTOR_SIZE = 1536   # ukuran angka untuk model di atas
+BATCH_SIZE = 100     # upload 100 dokumen sekali jalan
 
-# Berapa data yang diupload sekali kirim
-UKURAN_BATCH = 32
-
-
-# ---------------------------------------------------------------
-# LANGKAH 1 & 2: Baca file dan ubah jadi Document
-# ---------------------------------------------------------------
-def baca_data(path_file):
-    """Baca file JSONL. Hasilnya dua daftar: daftar Document dan daftar ID."""
-    daftar_dokumen = []
-    daftar_id = []
-
-    # JSONL = satu baris satu data JSON
-    with open(path_file, encoding="utf-8") as f:
-        for baris in f:
-            if not baris.strip():  # lewati baris kosong
-                continue
-
-            data = json.loads(baris)  # ubah teks JSON jadi dictionary Python
-
-            # Isi "payload" = info tambahan (kota, gaji, dll.)
-            # Kita buang key "text" dari sini karena teksnya
-            # sudah kita simpan terpisah sebagai page_content.
-            info_tambahan = dict(data["payload"])
-            info_tambahan.pop("text", None)
-
-            dokumen = Document(
-                page_content=data["text"],  # teks yang akan diubah jadi vector
-                metadata=info_tambahan,     # info tambahan, dipakai untuk filter
-            )
-            daftar_dokumen.append(dokumen)
-            # ID sudah disiapkan di preprocessing
-            daftar_id.append(data["id"])
-
-    print(f"Selesai baca file: {len(daftar_dokumen)} data")
-    return daftar_dokumen, daftar_id
+qdrant = QdrantClient(url=os.getenv("QDRANT_URL"),
+                      api_key=os.getenv("QDRANT_API_KEY"))
+openai_client = OpenAI()
 
 
-# ---------------------------------------------------------------
-# LANGKAH 3: Koneksi ke Qdrant dan model embedding
-# ---------------------------------------------------------------
-def siapkan_koneksi():
-    client = QdrantClient(
-        url=os.getenv("QDRANT_URL"),
-        api_key=os.getenv("QDRANT_API_KEY"),
-    )
-
-    # Embedding = mengubah teks jadi deretan angka (vector)
-    # supaya komputer bisa mencari teks yang "mirip artinya".
-    embeddings = OpenAIEmbeddings(
-        model=os.getenv("EMBEDDING_MODEL"),
-        api_key=os.getenv("OPENROUTER_API_KEY"),
-        base_url="https://openrouter.ai/api/v1",
-        check_embedding_ctx_length=False,  # wajib untuk OpenRouter
-    )
-    return client, embeddings
+# =============================================================
+# 2. TEKS -> ANGKA
+# =============================================================
+def embed(texts: list) -> list:
+    """Ubah daftar teks menjadi daftar angka (embedding)."""
+    response = openai_client.embeddings.create(
+        model=EMBEDDING_MODEL, input=texts)
+    return [item.embedding for item in response.data]
 
 
-# ---------------------------------------------------------------
-# LANGKAH 4: Buat collection (seperti "tabel" di database biasa)
-# ---------------------------------------------------------------
-def buat_collection(client, embeddings):
-    # Cek dulu: berapa panjang vector dari model ini?
-    # Setiap model punya panjang berbeda (misal 1536 atau 3072).
-    panjang_vector = len(embeddings.embed_query("tes"))
-
-    if client.collection_exists(NAMA_COLLECTION):
-        print(f"Collection '{NAMA_COLLECTION}' sudah ada, dipakai lagi.")
-    else:
-        client.create_collection(
-            collection_name=NAMA_COLLECTION,
+# =============================================================
+# 3. UPLOAD DOKUMEN (cukup dijalankan 1x)
+# =============================================================
+def upload_documents() -> None:
+    """Baca file JSONL lalu upload ke Qdrant."""
+    # Buat collection (seperti tabel) kalau belum ada
+    if not qdrant.collection_exists(COLLECTION_NAME):
+        qdrant.create_collection(
+            collection_name=COLLECTION_NAME,
             vectors_config=VectorParams(
-                size=panjang_vector,
-                distance=Distance.COSINE,  # cara mengukur kemiripan
-            ),
+                size=VECTOR_SIZE, distance=Distance.COSINE),
         )
-        print(
-            f"Collection '{NAMA_COLLECTION}' dibuat (panjang vector {panjang_vector}).")
 
-    # Index = "daftar isi" supaya filter cepat.
-    # Isi dari metadata disimpan di bawah key "metadata.",
-    # makanya nama field diawali "metadata.".
-    field_untuk_filter = {
-        "metadata.province": PayloadSchemaType.KEYWORD,
-        "metadata.city": PayloadSchemaType.KEYWORD,
-        "metadata.work_mode": PayloadSchemaType.KEYWORD,
-        "metadata.work_type": PayloadSchemaType.KEYWORD,
-        "metadata.salary_min": PayloadSchemaType.INTEGER,
-        "metadata.salary_max": PayloadSchemaType.INTEGER,
-    }
-    for nama_field, tipe in field_untuk_filter.items():
-        client.create_payload_index(NAMA_COLLECTION, nama_field, tipe)
+    # Baca dokumen (1 baris = 1 dokumen)
+    documents = []
+    with open(RAG_PATH, encoding="utf-8") as file:
+        for line in file:
+            if line.strip():
+                documents.append(json.loads(line))
+    print(f"Jumlah dokumen: {len(documents)}")
+
+    # Upload per 100 dokumen
+    for start in range(0, len(documents), BATCH_SIZE):
+        batch = documents[start:start + BATCH_SIZE]
+        vectors = embed([doc["document_text"] for doc in batch])
+
+        points = []
+        for doc, vector in zip(batch, vectors):
+            points.append(PointStruct(
+                # ID dibuat dari product_id, jadi kalau dijalankan ulang
+                # data tidak dobel
+                id=str(uuid.uuid5(uuid.NAMESPACE_DNS, doc["product_id"])),
+                vector=vector,
+                payload=doc,   # seluruh data dokumen ikut disimpan
+            ))
+        qdrant.upsert(collection_name=COLLECTION_NAME, points=points)
+        print(f"  terupload: {start + len(batch)}")
 
 
-# ---------------------------------------------------------------
-# LANGKAH 5: Upload per batch
-# ---------------------------------------------------------------
-def upload(client, embeddings, daftar_dokumen, daftar_id):
-    vector_store = QdrantVectorStore(
-        client=client,
-        collection_name=NAMA_COLLECTION,
-        embedding=embeddings,
+# =============================================================
+# 4. CARI PRODUK (dipakai Agent RAG)
+# =============================================================
+def search_products(question: str, top_k: int = 5) -> str:
+    """Cari produk yang paling mirip dengan pertanyaan, hasilnya berupa teks."""
+    hasil = qdrant.query_points(
+        collection_name=COLLECTION_NAME,
+        query=embed([question])[0],
+        limit=top_k,
     )
 
-    total = len(daftar_dokumen)
-    for awal in range(0, total, UKURAN_BATCH):
-        akhir = awal + UKURAN_BATCH
+    if len(hasil.points) == 0:
+        return "Tidak ada produk yang cocok."
 
-        # Ambil sepotong data: dari urutan 'awal' sampai sebelum 'akhir'
-        dokumen_batch = daftar_dokumen[awal:akhir]
-        id_batch = daftar_id[awal:akhir]
-
-        # Baris ini: teks -> embedding -> disimpan ke Qdrant
-        vector_store.add_documents(documents=dokumen_batch, ids=id_batch)
-
-        print(f"Terupload {min(akhir, total)} dari {total}")
+    lines = []
+    for number, point in enumerate(hasil.points, start=1):
+        lines.append(f"[{number}] product_id: {point.payload['product_id']}")
+        lines.append(point.payload["document_text"])
+        lines.append("")
+    return "\n".join(lines)
 
 
-# ---------------------------------------------------------------
-# PROGRAM UTAMA: jalankan semua langkah berurutan
-# ---------------------------------------------------------------
-def main():
-    daftar_dokumen, daftar_id = baca_data(FILE_DATA)
-    client, embeddings = siapkan_koneksi()
-    buat_collection(client, embeddings)
-    upload(client, embeddings, daftar_dokumen, daftar_id)
-
-    jumlah = client.count(NAMA_COLLECTION).count
-    print(
-        f"Selesai! Collection '{NAMA_COLLECTION}' sekarang berisi {jumlah} data.")
-
-
+# =============================================================
+# 5. RUN
+# =============================================================
 if __name__ == "__main__":
-    main()
+    if "--test" in sys.argv:
+        print(search_products("parfum dengan rating bagus", top_k=3))
+    else:
+        upload_documents()
