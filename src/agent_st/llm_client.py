@@ -5,10 +5,17 @@ Dipakai oleh 3 agent supaya kodenya tidak diulang-ulang:
     chat()            : tanya LLM 1x, dapat jawaban teks   (dipakai Agent RAG)
     run_with_tools()  : LLM boleh memanggil "tool" berkali-kali sampai
                         jawabannya siap                    (dipakai Agent Utama & Agent SQL)
+
+Ada juga "pencatat pemakaian" (start_usage_tracking) yang dipakai server.py
+untuk menghitung total token dan mencatat tool apa saja yang dipanggil.
+
+Ganti model cukup di file .env:
+    AGENT_MODEL=openai/gpt-4o-mini
 """
 
 import json
 import os
+from contextvars import ContextVar
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -28,7 +35,7 @@ if not OPENROUTER_API_KEY:
     raise ValueError("Variabel OPENROUTER_API_KEY belum diisi di file .env")
 
 # Nama model (format OpenRouter: "penyedia/nama-model")
-CHAT_MODEL = os.getenv("LLM_MODEL")
+CHAT_MODEL = os.getenv("AGENT_MODEL", "openai/gpt-4o-mini")
 
 MAX_STEPS = 5   # batas putaran tool, supaya agent tidak berputar selamanya
 
@@ -39,7 +46,40 @@ llm_client = OpenAI(
 
 
 # =============================================================
-# 2. CHAT SEDERHANA (tanpa tool)
+# 2. PENCATAT PEMAKAIAN (token & tool)
+# =============================================================
+# "Kotak catatan" untuk 1 permintaan. ContextVar membuat tiap permintaan
+# punya kotak sendiri, jadi 2 user yang bertanya bersamaan tidak tercampur.
+_usage_box = ContextVar("usage_box", default=None)
+
+
+def start_usage_tracking() -> dict:
+    """Siapkan kotak catatan baru. Dipanggil 1x di awal tiap permintaan."""
+    box = {"input_tokens": 0, "output_tokens": 0, "tool_messages": []}
+    _usage_box.set(box)
+    return box
+
+
+def record_usage(response) -> None:
+    """Tambahkan jumlah token dari 1 jawaban LLM ke kotak catatan."""
+    box = _usage_box.get()
+    if box is None or response.usage is None:
+        return
+    box["input_tokens"] += response.usage.prompt_tokens or 0
+    box["output_tokens"] += response.usage.completion_tokens or 0
+
+
+def record_tool(name: str, arguments: str, result: str) -> None:
+    """Catat 1 pemanggilan tool (nama, input, dan hasilnya)."""
+    box = _usage_box.get()
+    if box is None:
+        return
+    box["tool_messages"].append(
+        f"Tool  : {name}\nInput : {arguments}\nHasil : {result}")
+
+
+# =============================================================
+# 3. CHAT SEDERHANA (tanpa tool)
 # =============================================================
 def chat(system_prompt: str, user_message: str) -> str:
     """Kirim 1 pertanyaan ke LLM, kembalikan jawabannya (teks)."""
@@ -51,11 +91,12 @@ def chat(system_prompt: str, user_message: str) -> str:
         ],
         temperature=0.2,   # kecil = jawaban konsisten, tidak mengarang
     )
+    record_usage(response)
     return response.choices[0].message.content
 
 
 # =============================================================
-# 3. CHAT DENGAN TOOL (LLM boleh memanggil fungsi)
+# 4. CHAT DENGAN TOOL (LLM boleh memanggil fungsi)
 # =============================================================
 def run_with_tools(system_prompt, question, tools, functions, history=None) -> str:
     """
@@ -83,6 +124,7 @@ def run_with_tools(system_prompt, question, tools, functions, history=None) -> s
             tools=tools,
             temperature=0.2,
         )
+        record_usage(response)
         message = response.choices[0].message
 
         # Tidak ada permintaan tool -> ini jawaban akhir
@@ -105,10 +147,15 @@ def run_with_tools(system_prompt, question, tools, functions, history=None) -> s
 def run_one_tool(call, functions: dict) -> str:
     """Jalankan 1 permintaan tool dari LLM. Error dikembalikan sebagai teks."""
     name = call.function.name
+    arguments = call.function.arguments
+
     if name not in functions:
-        return f"ERROR: tool '{name}' tidak dikenal."
-    try:
-        arguments = json.loads(call.function.arguments)
-        return str(functions[name](**arguments))
-    except Exception as error:
-        return f"ERROR: {error}"
+        result = f"ERROR: tool '{name}' tidak dikenal."
+    else:
+        try:
+            result = str(functions[name](**json.loads(arguments)))
+        except Exception as error:
+            result = f"ERROR: {error}"
+
+    record_tool(name, arguments, result)
+    return result
