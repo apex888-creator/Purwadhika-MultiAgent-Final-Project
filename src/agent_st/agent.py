@@ -1,20 +1,17 @@
 """
 Agent UTAMA  ->  agent yang pertama kali berbicara dengan user.
 
-Tugasnya hanya memutuskan:
-    - pertanyaan soal produk / review / rekomendasi  -> panggil Agent RAG
-    - pertanyaan soal angka / total / rata-rata      -> panggil Agent SQL
-    - pertanyaan campuran                            -> panggil keduanya
-    - sapaan / obrolan umum                          -> jawab sendiri
-
-Struktur multi-agent:
+Tugasnya hanya memilih alat yang tepat:
+    - review / penjelasan produk     -> Agent RAG
+    - angka / total / rata-rata      -> Agent SQL
+    - cari / rekomendasi produk      -> alat di product_tools.py
+    - sapaan / obrolan umum          -> jawab sendiri
 
               USER
                |
-         Agent Utama   (prompt Langfuse: "main-agent")
-           /       \\
-    Agent RAG     Agent SQL
-    (Qdrant)      (SQLite)
+          Agent Utama
+        /      |       \\
+  Agent RAG  Agent SQL  Product Tools
 
 Cara pakai:
     from agent_st.agent import run_main_agent
@@ -28,6 +25,7 @@ from langfuse import observe
 
 from agent_st.langfuse_client import get_prompt_from_langfuse
 from agent_st.llm_client import run_with_tools
+from agent_st.product_tools import PRODUCT_FUNCTIONS, PRODUCT_TOOLS, make_tool
 from agent_st.rag_agent import run_rag_agent
 from agent_st.sql_agent import run_sql_agent
 
@@ -36,51 +34,39 @@ from agent_st.sql_agent import run_sql_agent
 # =============================================================
 PROMPT_NAME = "main-agent"   # nama prompt di Langfuse (harus sama persis)
 
-# Deskripsi 2 tool untuk LLM. Kalimat "description" sangat penting:
-# dari situlah LLM memutuskan harus memanggil agent yang mana.
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "ask_rag_agent",
-            "description": (
-                "Tanya Agent RAG. Gunakan untuk pertanyaan tentang PRODUK: "
-                "isi review pelanggan, produk dengan rating bagus, rekomendasi produk, "
-                "deskripsi produk per kategori."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string", "description": "Pertanyaan lengkap tentang produk."},
-                },
-                "required": ["question"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "ask_sql_agent",
-            "description": (
-                "Tanya Agent SQL. Gunakan untuk pertanyaan ANGKA / DATA: "
-                "total penjualan, jumlah pesanan, rata-rata rating atau harga, "
-                "ranking kategori, lokasi seller, status pesanan, lama pengiriman."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string", "description": "Pertanyaan lengkap tentang data/angka."},
-                },
-                "required": ["question"],
-            },
-        },
-    },
-]
+# Agent Utama punya 5 alat:
+#   - 2 alat di file ini : Agent RAG dan Agent SQL
+#   - 3 alat produk      : ada di product_tools.py
 
-# Kamus: nama tool -> fungsi Python yang dijalankan
+
+def make_agent_tool(name: str, description: str) -> dict:
+    """Bungkus 1 agent menjadi alat. Semua agent menerima 1 input: question."""
+    inputs = {"question": {"type": "string",
+                           "description": "Pertanyaan lengkap."}}
+    return make_tool(name, description, inputs, ["question"])
+
+
+# LLM memilih alat dari kalimat deskripsi ini, jadi tulis dengan jelas
+RAG_TOOL = make_agent_tool(
+    "ask_rag_agent",
+    "Tanya Agent RAG tentang isi review pelanggan dan penjelasan produk.",
+)
+
+SQL_TOOL = make_agent_tool(
+    "ask_sql_agent",
+    "Tanya Agent SQL untuk angka / data: total penjualan, jumlah pesanan, "
+    "rata-rata rating atau harga, ranking kategori, lokasi seller, "
+    "status pesanan, lama pengiriman.",
+)
+
+# Daftar semua alat (+ artinya digabung)
+TOOLS = [RAG_TOOL, SQL_TOOL] + PRODUCT_TOOLS
+
+# Kamus: nama alat -> fungsi Python. Tanda ** artinya "masukkan semua isinya"
 FUNCTIONS = {
     "ask_rag_agent": run_rag_agent,
     "ask_sql_agent": run_sql_agent,
+    **PRODUCT_FUNCTIONS,
 }
 
 
