@@ -16,6 +16,7 @@ Alamat server diatur di file .env:
     API_URL=https://nama-service.run.app   (setelah deploy ke cloud)
 """
 
+import base64
 import os
 
 import requests
@@ -56,7 +57,7 @@ def format_history(history: list) -> str:
     return "\n".join(f'{msg["role"]}: {msg["content"]}' for msg in history)
 
 
-def send_chat(question: str, history: list) -> dict:
+def send_chat(payload: dict) -> dict:
     """
     Kirim pertanyaan ke server.py, kembalikan hasilnya dalam bentuk kamus.
     Kalau gagal, kembalikan pesan error (supaya halaman tidak crash).
@@ -65,7 +66,7 @@ def send_chat(question: str, history: list) -> dict:
         response = requests.post(
             f"{API_URL}/chat",
             # Nama field di sini HARUS sama dengan ChatRequest di server.py
-            json={"query": question, "history": history},
+            json=payload,
             timeout=TIMEOUT,
         )
         response.raise_for_status()
@@ -73,6 +74,7 @@ def send_chat(question: str, history: list) -> dict:
 
         # Nama field di sini HARUS sama dengan ChatResponse di server.py
         return {
+            "question": data["question"],
             "answer": data["response"],
             "input_tokens": data["input_tokens"],
             "output_tokens": data["output_tokens"],
@@ -82,6 +84,7 @@ def send_chat(question: str, history: list) -> dict:
     except Exception as error:
         st.error(f"Gagal memanggil API ({API_URL}): {error}")
         return {
+            "question": payload["query"] or "(input gagal diproses)",
             "answer": "Maaf, terjadi error saat menghubungi server.",
             "input_tokens": 0,
             "output_tokens": 0,
@@ -110,44 +113,86 @@ def show_details(result: dict, history: list) -> None:
         )
 
 
+def to_base64(file) -> str:
+    """Ubah file menjadi teks base64 supaya bisa dikirim lewat JSON."""
+    return base64.b64encode(file.getvalue()).decode()
+
+
+def build_payload(prompt, history: list) -> dict:
+    """Susun data untuk server dari teks, lampiran, dan rekaman."""
+    payload = {"query": prompt.text or "", "history": history}
+    if prompt.files:
+        payload["image_base64"] = to_base64(prompt.files[0])
+        payload["image_type"] = prompt.files[0].type
+    if prompt.audio:
+        payload["audio_base64"] = to_base64(prompt.audio)
+    return payload
+
+
+def speak(message: dict) -> None:
+    """Minta suara ke server, simpan di pesan supaya tidak dibuat ulang."""
+    try:
+        response = requests.post(
+            f"{API_URL}/tts", json={"text": message["content"]}, timeout=TIMEOUT)
+        response.raise_for_status()
+        message["audio"] = base64.b64decode(response.json()["audio_base64"])
+    except Exception as error:
+        st.error(f"Gagal membuat suara: {error}")
+
+
+def show_message(number: int, message: dict) -> None:
+    """Tampilkan 1 pesan. Jawaban agent punya tombol Dengarkan dan detail."""
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+        if message["role"] != "assistant":
+            return
+        if st.button("🔊 Dengarkan", key=f"tts_{number}"):
+            if "audio" not in message:
+                speak(message)
+        if "audio" in message:
+            st.audio(message["audio"], format="audio/wav")
+        show_details(message["result"], message["history"])
+
+
 # =============================================================
 # 3. TAMPILAN HALAMAN
 # =============================================================
 st.title("Chatbot Olist")
-st.caption(
-    "Tanya soal produk & review (Agent RAG) atau angka penjualan (Agent SQL).")
+st.caption("Tanya lewat teks, suara, atau foto produk.")
 
-# Tombol di sidebar untuk mengulang percakapan dari awal
 if st.sidebar.button("Hapus riwayat chat"):
     st.session_state.messages = []
 
-# Siapkan tempat menyimpan riwayat chat (hanya sekali, saat halaman pertama dibuka)
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-# Tampilkan semua pesan sebelumnya
-for message in st.session_state.messages:
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+# Kotak input: ada tombol lampiran file dan tombol mikrofon
+prompt = st.chat_input(
+    "Ketik, rekam, atau lampirkan foto...",
+    accept_file=True,
+    file_type=["jpg", "jpeg", "png", "webp"],
+    accept_audio=True,
+)
 
-# Kotak input di bagian bawah. Kode di dalam "if" jalan saat user menekan Enter.
-if prompt := st.chat_input("Tanya apa saja tentang produk Olist..."):
-
-    # Langkah 1: ambil riwayat SEBELUM pertanyaan baru ditambahkan
-    history = st.session_state.messages[-MAX_HISTORY:]
-
-    # Langkah 2: tampilkan & simpan pertanyaan user
-    with st.chat_message("user"):
-        st.markdown(prompt)
-    st.session_state.messages.append({"role": "user", "content": prompt})
-
-    # Langkah 3: kirim ke server, tampilkan & simpan jawaban
-    with st.chat_message("assistant"):
+# Kalau user mengirim sesuatu: cek foto -> kirim ke server -> simpan hasil
+if prompt:
+    if prompt.files and prompt.files[0].size > 5_000_000:
+        st.error("Ukuran foto maksimal 5 MB.")
+    else:
+        history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in st.session_state.messages[-MAX_HISTORY:]
+        ]
         with st.spinner("Agent sedang berpikir..."):
-            result = send_chat(prompt, history)
-        st.markdown(result["answer"])
-    st.session_state.messages.append(
-        {"role": "assistant", "content": result["answer"]})
+            result = send_chat(build_payload(prompt, history))
+        st.session_state.messages.append(
+            {"role": "user", "content": result["question"]})
+        st.session_state.messages.append(
+            {"role": "assistant", "content": result["answer"],
+             "result": result, "history": history})
 
-    # Langkah 4: tampilkan detail (tool, riwayat, token)
-    show_details(result, history)
+# Streamlit menjalankan ulang file ini setiap ada klik,
+# jadi semua pesan digambar ulang dari session_state.
+# (digambar ulang setiap ada tombol diklik)
+for number, message in enumerate(st.session_state.messages):
+    show_message(number, message)
