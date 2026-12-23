@@ -151,7 +151,9 @@ def show_message(number: int, message: dict) -> None:
                 speak(message)
         if "audio" in message:
             st.audio(message["audio"], format="audio/wav")
-        show_details(message["result"], message["history"])
+        # Pesan dari versi lama tidak punya detail, jadi dicek dulu
+        if "result" in message:
+            show_details(message["result"], message["history"])
 
 
 # =============================================================
