@@ -14,6 +14,8 @@ Cara pakai di agent.py:
 import sqlite3
 from pathlib import Path
 
+from langfuse import observe
+
 # Lokasi database (sama seperti di preprocessing.py)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = PROJECT_ROOT / "data" / "processed" / "olist.db"
@@ -61,6 +63,7 @@ Tips menulis query:
 # =============================================================
 # 2. JALANKAN QUERY
 # =============================================================
+@observe(as_type="tool")
 def run_sql_query(query: str) -> str:
     """
     Jalankan query SQL dan kembalikan hasilnya dalam bentuk teks.

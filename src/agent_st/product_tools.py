@@ -19,6 +19,7 @@ import sqlite3
 import uuid
 from contextlib import closing
 
+from langfuse import observe
 from qdrant_client.models import FieldCondition, Filter, MatchValue, Range
 
 from agent_st.preprocessing import DB_PATH
@@ -79,6 +80,7 @@ def build_filter(category, min_price, max_price, min_rating):
 # =============================================================
 # 3. TIGA ALAT
 # =============================================================
+@observe(as_type="tool")
 def search_catalog(query: str, category: str = None, min_price: float = None,
                    max_price: float = None, min_rating: float = None) -> str:
     """ALAT 1: cari produk yang maknanya mirip dengan kalimat user."""
@@ -111,7 +113,8 @@ def find_bought_together(product_id: str) -> str:
 
     lines = []
     for other_id, category, total in rows:
-        lines.append(f"product_id: {other_id} | {category} | {total} order bersama")
+        lines.append(
+            f"product_id: {other_id} | {category} | {total} order bersama")
     return "\n".join(lines)
 
 
@@ -122,6 +125,7 @@ def find_similar(point_id: str) -> str:
     return format_products(result.points)
 
 
+@observe(as_type="tool")
 def similar_products(product_id: str) -> str:
     """ALAT 2: rekomendasi dari 1 produk."""
     # ID di Qdrant dibuat dengan cara yang sama seperti di qdrant_database.py
@@ -136,6 +140,7 @@ def similar_products(product_id: str) -> str:
     )
 
 
+@observe(as_type="tool")
 def popular_products(category: str = None) -> str:
     """ALAT 3: produk terbaik, boleh dibatasi 1 kategori."""
     # Skor = rata-rata rating yang "ditahan" ke rata-rata semua produk,
@@ -195,7 +200,8 @@ CATEGORY_LIST = ", ".join(row[0] for row in rows)
 
 TEXT = {"type": "string"}
 NUMBER = {"type": "number"}
-CATEGORY = {"type": "string", "description": f"Salah satu dari: {CATEGORY_LIST}"}
+CATEGORY = {"type": "string",
+            "description": f"Salah satu dari: {CATEGORY_LIST}"}
 
 PRODUCT_TOOLS = [
     make_tool(

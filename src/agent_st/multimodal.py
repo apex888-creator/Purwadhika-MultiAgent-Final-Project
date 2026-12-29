@@ -22,13 +22,17 @@ import io
 import os
 import wave
 
+from langfuse import observe
+
 from agent_st.llm_client import CHAT_MODEL, llm_client, record_usage
 
 # =============================================================
 # 1. PENGATURAN  (bisa diganti lewat .env)
 # =============================================================
-STT_MODEL = os.getenv("STT_MODEL", "microsoft/mai-transcribe-2.5")     # STT = speech to text
-TTS_MODEL = os.getenv("TTS_MODEL", "google/gemini-3.8-flash-lite-tts")  # TTS = text to speech
+# STT = speech to text
+STT_MODEL = os.getenv("STT_MODEL", "microsoft/mai-transcribe-2.5")
+# TTS = text to speech
+TTS_MODEL = os.getenv("TTS_MODEL", "google/gemini-3.8-flash-lite-tts")
 TTS_VOICE = os.getenv("TTS_VOICE", "Kore")
 MAX_SPEECH_CHARS = 2000   # teks panjang dipotong supaya hemat biaya
 
@@ -41,6 +45,7 @@ IMAGE_PROMPT = (
 # =============================================================
 # 2. FOTO -> TEKS
 # =============================================================
+@observe(capture_input=False)
 def image_to_text(image_base64: str, image_type: str) -> str:
     """Minta LLM menjelaskan produk yang ada di foto."""
     image_url = f"data:{image_type};base64,{image_base64}"
@@ -61,6 +66,7 @@ def image_to_text(image_base64: str, image_type: str) -> str:
 # =============================================================
 # 3. SUARA -> TEKS
 # =============================================================
+@observe(capture_input=False)
 def audio_to_text(audio_base64: str) -> str:
     """Ubah rekaman WAV menjadi teks. Bahasanya dideteksi oleh model."""
     audio_bytes = base64.b64decode(audio_base64)
@@ -90,6 +96,7 @@ def pcm_to_wav(pcm_bytes: bytes) -> bytes:
     return buffer.getvalue()
 
 
+@observe(capture_output=False)
 def text_to_audio(text: str) -> str:
     """Bacakan teks, kembalikan file WAV dalam bentuk base64."""
     clean_text = text.replace("*", "").replace("#", "")   # buang tanda format

@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from typing import List
 
 from fastapi import FastAPI, HTTPException
-from langfuse import get_client
+from langfuse import get_client, observe
 from pydantic import BaseModel
 
 from agent_st.agent import run_main_agent
@@ -71,6 +71,7 @@ class ChatRequest(BaseModel):
     image_type: str = "image/jpeg"   # jenis foto
     audio_base64: str = ""           # rekaman suara WAV (opsional)
     history: List[Message] = []      # riwayat chat sebelumnya (boleh kosong)
+    session_id: str = ""             # penanda percakapan (untuk Langfuse)
 
 
 class ChatResponse(BaseModel):
@@ -123,6 +124,8 @@ def health():
 
 
 @app.post("/chat", response_model=ChatResponse)
+# 1 pertanyaan = 1 trace. Capture dimatikan agar base64 tidak ikut terkirim.
+@observe(name="chat-request", capture_input=False, capture_output=False)
 def chat(data: ChatRequest):
     """Alamat utama: terima pertanyaan, tanya agent, kirim jawaban."""
     if not (data.query.strip() or data.image_base64 or data.audio_base64):
@@ -137,10 +140,14 @@ def chat(data: ChatRequest):
     # Langkah 2: ubah riwayat jadi daftar kamus biasa
     history = [message.model_dump() for message in data.history]
 
+    # Kelompokkan trace per percakapan
+    get_client().update_current_trace(session_id=data.session_id or None)
+
     # Langkah 3: tanya Agent Utama
     try:
         question = build_question(data)
         answer = run_main_agent(question, history)
+        get_client().update_current_trace(input=question, output=answer)
     except Exception:
         # logger.exception mencetak detail error lengkap di terminal server
         logger.exception("Agent gagal memproses pertanyaan")

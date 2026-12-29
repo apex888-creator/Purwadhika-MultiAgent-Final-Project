@@ -17,7 +17,8 @@ import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from langfuse import observe
+from langfuse.openai import OpenAI   # embedding ikut tercatat di Langfuse
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
 
@@ -119,6 +120,7 @@ def upload_documents() -> None:
 # =============================================================
 # 4. CARI PRODUK (dipakai Agent RAG)
 # =============================================================
+@observe(as_type="retriever")
 def search_products(question: str, top_k: int = 5) -> str:
     """Cari produk yang paling mirip dengan pertanyaan, hasilnya berupa teks."""
     hasil = qdrant.query_points(

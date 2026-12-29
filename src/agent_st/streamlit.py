@@ -18,6 +18,7 @@ Alamat server diatur di file .env:
 
 import base64
 import os
+import uuid
 
 import requests
 import streamlit as st
@@ -164,9 +165,13 @@ st.caption("Tanya lewat teks, suara, atau foto produk.")
 
 if st.sidebar.button("Hapus riwayat chat"):
     st.session_state.messages = []
+    st.session_state.session_id = str(uuid.uuid4())   # sesi Langfuse baru
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
+
+if "session_id" not in st.session_state:
+    st.session_state.session_id = str(uuid.uuid4())
 
 # Kotak input: ada tombol lampiran file dan tombol mikrofon
 prompt = st.chat_input(
@@ -186,7 +191,9 @@ if prompt:
             for m in st.session_state.messages[-MAX_HISTORY:]
         ]
         with st.spinner("Agent sedang berpikir..."):
-            result = send_chat(build_payload(prompt, history))
+            payload = build_payload(prompt, history)
+            payload["session_id"] = st.session_state.session_id
+            result = send_chat(payload)
         st.session_state.messages.append(
             {"role": "user", "content": result["question"]})
         st.session_state.messages.append(
