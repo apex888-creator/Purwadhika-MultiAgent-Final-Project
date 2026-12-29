@@ -6,4 +6,3 @@ lambda-env.json
 # Dataset
 data/*.csv
 data/*.db
-data/processed/
